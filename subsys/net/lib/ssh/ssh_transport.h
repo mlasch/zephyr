@@ -59,6 +59,7 @@ struct ssh_transport_user_request {
 			struct ssh_channel *channel;
 			enum ssh_channel_request_type type;
 			bool want_reply;
+			const char *command;
 		} channel_request;
 		struct ssh_transport_user_request_channel_request_result {
 			struct ssh_channel *channel;

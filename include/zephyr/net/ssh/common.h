@@ -99,7 +99,14 @@ struct ssh_channel_event_channel_request {
 	enum ssh_channel_request_type type;
 	/** True if the peer expects a reply. */
 	bool want_reply;
-	/* TODO: Union of request type data */
+	/** Command for @ref SSH_CHANNEL_REQUEST_EXEC or name of the subsystem for
+	 * @ref SSH_CHANNEL_REQUEST_SUBSYSTEM, NULL for all other types. It is
+	 * not null-terminated and only valid during the callback.
+	 */
+	const char *command;
+	/** Length of @p command in bytes. */
+	size_t command_len;
+	/* TODO: Data of the other request types */
 };
 
 /** Data for SSH_CHANNEL_EVENT_REQUEST_RESULT event. */
@@ -276,6 +283,17 @@ int ssh_channel_request_result(struct ssh_channel *channel, bool success);
  * @return 0 on success, or a negative error code on failure.
  */
 int ssh_channel_request_shell(struct ssh_channel *channel);
+
+/**
+ * @brief Request the execution of a command on a channel.
+ *
+ * @param channel Pointer to the SSH channel.
+ * @param command Null-terminated command. It is not copied and must stay valid
+ *                until the @ref SSH_CHANNEL_EVENT_REQUEST_RESULT event.
+ *
+ * @return 0 on success, or a negative error code on failure.
+ */
+int ssh_channel_request_exec(struct ssh_channel *channel, const char *command);
 
 #endif /* CONFIG_SSH_CLIENT || __DOXYGEN__ */
 
