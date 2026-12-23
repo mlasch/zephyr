@@ -6,3 +6,9 @@ common:
   platform_allow: native_sim
 tests:
   net.ssh.server: {}
+  net.ssh.server.mlkem:
+    modules:
+      - mlkem-native
+    extra_configs:
+      - CONFIG_MLKEM_NATIVE=y
+      - CONFIG_SSH_KEX_MLKEM768X25519=y

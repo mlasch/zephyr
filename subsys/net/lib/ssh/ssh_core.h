@@ -25,6 +25,10 @@
 
 enum ssh_kex_alg {
 	SSH_KEX_ALG_CURVE25519_SHA256,
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+	/* Server only, has to be the last one */
+	SSH_KEX_ALG_MLKEM768X25519_SHA256,
+#endif
 };
 
 enum ssh_host_key_alg {

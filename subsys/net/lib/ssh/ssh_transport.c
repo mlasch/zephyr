@@ -232,6 +232,11 @@ void ssh_transport_close(struct ssh_transport *transport)
 		transport->server_kexinit = NULL;
 	}
 
+	if (transport->hybrid_reply != NULL) {
+		sys_heap_free(&transport->kex_heap, transport->hybrid_reply);
+		transport->hybrid_reply = NULL;
+	}
+
 	if (transport->shared_secret != NULL) {
 		sys_heap_free(&transport->kex_heap, transport->shared_secret);
 		transport->shared_secret = NULL;

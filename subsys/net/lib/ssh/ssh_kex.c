@@ -19,11 +19,16 @@ LOG_MODULE_DECLARE(ssh, CONFIG_SSH_LOG_LEVEL);
 
 static int gen_all_keys(struct ssh_transport *transport);
 static int gen_key(struct ssh_transport *transport, char c, uint8_t *buf, size_t len);
+static bool write_shared_secret(const struct ssh_transport *transport,
+				struct ssh_payload *payload);
 
 /* Note: The order of the strings is important */
 static const struct ssh_string supported_kex_algs[] = {
 	[SSH_KEX_ALG_CURVE25519_SHA256] = SSH_STRING_LITERAL("curve25519-sha256"),
 	/* SSH_STRING_LITERAL("curve25519-sha256@libssh.org"), */
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+	[SSH_KEX_ALG_MLKEM768X25519_SHA256] = SSH_STRING_LITERAL("mlkem768x25519-sha256"),
+#endif
 };
 static const struct ssh_string supported_server_host_key_algs[] = {
 	/* SSH_STRING_LITERAL("ssh-ed25519"), */
@@ -59,6 +64,13 @@ BUILD_ASSERT(ARRAY_SIZE(supported_mac_algs) > 0);
 BUILD_ASSERT(ARRAY_SIZE(supported_compression_algs) > 0);
 BUILD_ASSERT(ARRAY_SIZE(supported_languages) > 0);
 
+static uint32_t get_num_kex_algs(const struct ssh_transport *transport)
+{
+	/* The client does not support the hybrid algorithm, which is the last one */
+	return transport->server ? ARRAY_SIZE(supported_kex_algs) :
+				   SSH_KEX_ALG_CURVE25519_SHA256 + 1;
+}
+
 int ssh_kex_send_kexinit(struct ssh_transport *transport)
 {
 	const bool first_kex_pkt_follows = false;
@@ -74,7 +86,7 @@ int ssh_kex_send_kexinit(struct ssh_transport *transport)
 
 	SSH_PAYLOAD_BUF(payload, transport->tx_buf);
 
-	for (; num_kex_algs < ARRAY_SIZE(supported_kex_algs); num_kex_algs++) {
+	for (; num_kex_algs < get_num_kex_algs(transport); num_kex_algs++) {
 		kex_algs[num_kex_algs] = supported_kex_algs[num_kex_algs];
 	}
 
@@ -237,7 +249,7 @@ int ssh_kex_process_kexinit(struct ssh_transport *transport, struct ssh_payload 
 	}
 
 	ret = kex_name_list_find_first(transport->server, supported_kex_algs,
-				       ARRAY_SIZE(supported_kex_algs), &name_list, &name);
+				       get_num_kex_algs(transport), &name_list, &name);
 	if (ret < 0) {
 		NET_DBG("No suitable %s alg", "kex");
 		return ret;
@@ -608,6 +620,11 @@ int ssh_kex_process_newkeys(struct ssh_transport *transport, struct ssh_payload 
 		transport->server_kexinit = NULL;
 	}
 
+	if (transport->hybrid_reply != NULL) {
+		sys_heap_free(&transport->kex_heap, transport->hybrid_reply);
+		transport->hybrid_reply = NULL;
+	}
+
 	if (transport->shared_secret != NULL) {
 		ssh_zeroize((void *)transport->shared_secret->data, transport->shared_secret->len);
 		sys_heap_free(&transport->kex_heap, transport->shared_secret);
@@ -673,6 +690,9 @@ int ssh_kex_gen_exchange_hash(struct ssh_transport *transport,
 	 *     string   Q_C, client's ephemeral public key octet string
 	 *     string   Q_S, server's ephemeral public key octet string
 	 *     mpint    K,   shared secret
+	 *
+	 * With a hybrid key exchange, Q_C and Q_S are replaced by C_INIT and S_REPLY,
+	 * and K is a string.
 	 */
 
 	/* The exchange hash data is quite large, each item is hashed piecemeal to
@@ -775,15 +795,21 @@ int ssh_kex_gen_exchange_hash(struct ssh_transport *transport,
 		} else {
 			/* Local key, first if we are a client otherwise second */
 			uint8_t pubkey_buff[32];
+			const uint8_t *pubkey = pubkey_buff;
 			size_t pubkey_len;
 
-			status = psa_export_public_key(
-				transport->ecdh_ephemeral_key,
-				pubkey_buff, sizeof(pubkey_buff), &pubkey_len);
-			if (status != PSA_SUCCESS) {
-				NET_ERR("Failed to write pubkey: %d", status);
-				ret = -EIO;
-				goto exit;
+			if (transport->hybrid_reply != NULL) {
+				pubkey = transport->hybrid_reply->data;
+				pubkey_len = transport->hybrid_reply->len;
+			} else {
+				status = psa_export_public_key(
+					transport->ecdh_ephemeral_key,
+					pubkey_buff, sizeof(pubkey_buff), &pubkey_len);
+				if (status != PSA_SUCCESS) {
+					NET_ERR("Failed to write pubkey: %d", status);
+					ret = -EIO;
+					goto exit;
+				}
 			}
 
 			sys_put_be32(pubkey_len, buf);
@@ -793,18 +819,17 @@ int ssh_kex_gen_exchange_hash(struct ssh_transport *transport,
 				goto exit;
 			}
 
-			if (psa_hash_update(&hash_op, pubkey_buff, pubkey_len) != PSA_SUCCESS) {
+			if (psa_hash_update(&hash_op, pubkey, pubkey_len) != PSA_SUCCESS) {
 				ret = -EIO;
 				goto exit;
 			}
 		}
 	}
 
-	/* mpint K, shared secret */
+	/* K, shared secret */
 	payload.len = 0;
 
-	if (!ssh_payload_write_mpint(&payload, transport->shared_secret->data,
-				     transport->shared_secret->len, false)) {
+	if (!write_shared_secret(transport, &payload)) {
 		ret = -ENOBUFS;
 		goto exit;
 	}
@@ -837,12 +862,27 @@ exit:
 	return ret;
 }
 
+static bool write_shared_secret(const struct ssh_transport *transport,
+				struct ssh_payload *payload)
+{
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+	if (transport->algs.kex == SSH_KEX_ALG_MLKEM768X25519_SHA256) {
+		/* The output of a hash and not an integer */
+		return ssh_payload_write_string(payload, transport->shared_secret);
+	}
+#endif
+
+	return ssh_payload_write_mpint(payload, transport->shared_secret->data,
+				       transport->shared_secret->len, false);
+}
+
 static int gen_all_keys(struct ssh_transport *transport)
 {
 	/*
 	 * o  Initial IV client to server: HASH(K || H || "A" || session_id)
-	 *      (Here K is encoded as mpint and "A" as byte and session_id as raw
-	 *      data.  "A" means the single character A, ASCII 65).
+	 *      (Here K is encoded as mpint, or as string with a hybrid key
+	 *      exchange, and "A" as byte and session_id as raw data.  "A" means
+	 *      the single character A, ASCII 65).
 	 * o  Initial IV server to client: HASH(K || H || "B" || session_id)
 	 * o  Encryption key client to server: HASH(K || H || "C" || session_id)
 	 * o  Encryption key server to client: HASH(K || H || "D" || session_id)
@@ -912,9 +952,8 @@ static int gen_key(struct ssh_transport *transport, char c, uint8_t *buf, size_t
 
 	SSH_PAYLOAD_BUF(payload, transport->tx_buf);
 
-	/* mpint K, shared secret */
-	if (!ssh_payload_write_mpint(&payload, transport->shared_secret->data,
-				     transport->shared_secret->len, false)) {
+	/* K, shared secret */
+	if (!write_shared_secret(transport, &payload)) {
 		ret = -ENOBUFS;
 		goto exit;
 	}

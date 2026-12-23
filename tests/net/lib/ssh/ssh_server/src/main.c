@@ -30,12 +30,20 @@
  *   bytes 22-149:  algorithm name-lists + trailing fields (deterministic)
  *   bytes 150-159: random padding
  *   Total: 160 bytes
+ *
+ * With CONFIG_SSH_KEX_MLKEM768X25519 the kex name-list is 22 bytes longer and
+ * the padding 6 bytes shorter.
  */
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+#define KEXINIT_SIZE             176
+#define KEXINIT_NAMELISTS_LEN    150
+#else
 #define KEXINIT_SIZE             160
+#define KEXINIT_NAMELISTS_LEN    128
+#endif
 #define KEXINIT_COOKIE_OFFSET    6
 #define KEXINIT_COOKIE_LEN       16
 #define KEXINIT_NAMELISTS_OFFSET (KEXINIT_COOKIE_OFFSET + KEXINIT_COOKIE_LEN)
-#define KEXINIT_NAMELISTS_LEN    128
 
 /* Newkeys packet: 4 (pkt_len) + 1 (pad_len) + 1 (msg_id) + 10 (padding) = 16 */
 #define NEWKEYS_SIZE 16
@@ -75,6 +83,19 @@ static void recv_exact(int fd, unsigned char *buf, size_t needed)
 	}
 }
 
+/* Send all bytes, the packet can be larger than the free network buffers */
+static void send_all(int fd, const unsigned char *buf, size_t len)
+{
+	size_t total = 0;
+	int ret;
+
+	while (total < len) {
+		ret = zsock_send(fd, buf + total, len - total, 0);
+		zassert_true(ret > 0, "send() failed (%d)", errno);
+		total += ret;
+	}
+}
+
 static void test_ssh_server(void)
 {
 	static const char *expected_identity = "SSH-2.0-zephyr\r\n";
@@ -99,10 +120,20 @@ static void test_ssh_server(void)
 	 * regardless of the entropy source or crypto backend.
 	 */
 	static const uint8_t expected_kexinit_namelists[] = {
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+		/* kex: "curve25519-sha256,mlkem768x25519-sha256" */
+		0x00, 0x00, 0x00, 0x27, 0x63, 0x75, 0x72, 0x76,
+		0x65, 0x32, 0x35, 0x35, 0x31, 0x39, 0x2d, 0x73,
+		0x68, 0x61, 0x32, 0x35, 0x36, 0x2c, 0x6d, 0x6c,
+		0x6b, 0x65, 0x6d, 0x37, 0x36, 0x38, 0x78, 0x32,
+		0x35, 0x35, 0x31, 0x39, 0x2d, 0x73, 0x68, 0x61,
+		0x32, 0x35, 0x36,
+#else
 		/* kex: "curve25519-sha256" */
 		0x00, 0x00, 0x00, 0x11, 0x63, 0x75, 0x72, 0x76,
 		0x65, 0x32, 0x35, 0x35, 0x31, 0x39, 0x2d, 0x73,
 		0x68, 0x61, 0x32, 0x35, 0x36,
+#endif
 		/* host_key: "rsa-sha2-256" */
 		0x00, 0x00, 0x00, 0x0c, 0x72, 0x73, 0x61, 0x2d,
 		0x73, 0x68, 0x61, 0x32, 0x2d, 0x32, 0x35, 0x36,
@@ -134,6 +165,13 @@ static void test_ssh_server(void)
 
 	BUILD_ASSERT(sizeof(expected_kexinit_namelists) == KEXINIT_NAMELISTS_LEN);
 
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+	/* Client kex hybrid init: ML-KEM key with all coefficients 0, X25519 key */
+	static const uint8_t client_kex_ecdh_init[4 + 1228] = {
+		0x00, 0x00, 0x04, 0xcc, 0x06, 0x1e, 0x00, 0x00, 0x04, 0xc0,
+		[10 + 1184] = 0x09,
+	};
+#else
 	/* Client kex ecdh init (deterministic client ephemeral key) */
 	const uint8_t client_kex_ecdh_init[] = {
 		0x00, 0x00, 0x00, 0x2c, 0x06, 0x1e, 0x00, 0x00, 0x00,
@@ -143,6 +181,7 @@ static void test_ssh_server(void)
 		0x58, 0x0a, 0xbb, 0xa8, 0x4f, 0x37, 0xa2, 0xac, 0xf8,
 		0x14, 0xfd, 0x71
 	};
+#endif
 
 	zassert_ok(ssh_keygen(host_key_index, SSH_HOST_KEY_TYPE_RSA, key_size_bits),
 		   "Failed to generate server host key");
@@ -200,13 +239,17 @@ static void test_ssh_server(void)
 			  KEXINIT_NAMELISTS_LEN,
 			  "Incorrect server kexinit algorithms");
 
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+	/* Change the name of curve25519-sha256, so that the hybrid algorithm is used */
+	buf[KEXINIT_NAMELISTS_OFFSET + 4] = 'x';
+#endif
+
 	/* Send received kexinit back as client kexinit (algorithms match) */
 	ret = zsock_send(client_fd, buf, KEXINIT_SIZE, 0);
 	zassert_not_equal(ret, -1, "send() failed (%d)", errno);
 
 	/* Send client kex ecdh init */
-	ret = zsock_send(client_fd, client_kex_ecdh_init, sizeof(client_kex_ecdh_init), 0);
-	zassert_not_equal(ret, -1, "send() failed (%d)", errno);
+	send_all(client_fd, client_kex_ecdh_init, sizeof(client_kex_ecdh_init));
 
 	/*
 	 * Receive server kex ecdh reply. The content depends on the randomly
@@ -216,7 +259,8 @@ static void test_ssh_server(void)
 	recv_exact(client_fd, buf, 4);
 	pkt_len = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
 		  ((uint32_t)buf[2] << 8) | (uint32_t)buf[3];
-	zassert_true(pkt_len > 50 && pkt_len < 2000,
+	zassert_true(pkt_len > (IS_ENABLED(CONFIG_SSH_KEX_MLKEM768X25519) ? 1120 : 50) &&
+		     pkt_len < 2000,
 		     "Unreasonable kex ecdh reply packet length: %u", pkt_len);
 	recv_exact(client_fd, buf + 4, pkt_len);
 	zassert_equal(buf[5], SSH_MSG_KEX_ECDH_REPLY,

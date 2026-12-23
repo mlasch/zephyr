@@ -14,6 +14,8 @@ LOG_MODULE_DECLARE(ssh, CONFIG_SSH_LOG_LEVEL);
 #include <psa/crypto.h>
 
 #ifdef CONFIG_SSH_SERVER
+static int gen_server_secret(struct ssh_transport *transport,
+			     const struct ssh_string *client_ephemeral_key);
 static int send_kex_ecdh_reply(struct ssh_transport *transport);
 #endif
 
@@ -73,8 +75,6 @@ int ssh_kex_ecdh_process_msg(struct ssh_transport *transport, uint8_t msg_id,
 #ifdef CONFIG_SSH_SERVER
 	case SSH_MSG_KEX_ECDH_INIT: {
 		struct ssh_string client_ephemeral_key;
-		psa_key_attributes_t attr;
-		psa_status_t kex_status;
 
 		NET_DBG("KEX_ECDH_INIT");
 
@@ -90,22 +90,7 @@ int ssh_kex_ecdh_process_msg(struct ssh_transport *transport, uint8_t msg_id,
 			return -EINVAL;
 		}
 
-		/* Generate ephemeral Curve25519 key */
-		attr = (psa_key_attributes_t)PSA_KEY_ATTRIBUTES_INIT;
-
-		psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY));
-		psa_set_key_bits(&attr, 255);
-		psa_set_key_algorithm(&attr, PSA_ALG_ECDH);
-		psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DERIVE | PSA_KEY_USAGE_EXPORT);
-
-		kex_status = psa_generate_key(&attr, &transport->ecdh_ephemeral_key);
-		psa_reset_key_attributes(&attr);
-		if (kex_status != PSA_SUCCESS) {
-			NET_ERR("genkey curve25519 failed: %d", kex_status);
-			return -EIO;
-		}
-
-		ret = gen_shared_secret(transport, &client_ephemeral_key);
+		ret = gen_server_secret(transport, &client_ephemeral_key);
 		if (ret != 0) {
 			NET_ERR("gen shared secret failed: %d", ret);
 			return ret;
@@ -216,6 +201,34 @@ int ssh_kex_ecdh_process_msg(struct ssh_transport *transport, uint8_t msg_id,
 }
 
 #ifdef CONFIG_SSH_SERVER
+static int gen_server_secret(struct ssh_transport *transport,
+			     const struct ssh_string *client_ephemeral_key)
+{
+	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+	psa_status_t status;
+
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+	if (transport->algs.kex == SSH_KEX_ALG_MLKEM768X25519_SHA256) {
+		return ssh_kex_mlkem_gen_shared_secret(transport, client_ephemeral_key);
+	}
+#endif
+
+	/* Generate ephemeral Curve25519 key */
+	psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY));
+	psa_set_key_bits(&attr, 255);
+	psa_set_key_algorithm(&attr, PSA_ALG_ECDH);
+	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DERIVE | PSA_KEY_USAGE_EXPORT);
+
+	status = psa_generate_key(&attr, &transport->ecdh_ephemeral_key);
+	psa_reset_key_attributes(&attr);
+	if (status != PSA_SUCCESS) {
+		NET_ERR("genkey curve25519 failed: %d", status);
+		return -EIO;
+	}
+
+	return gen_shared_secret(transport, client_ephemeral_key);
+}
+
 static int send_kex_ecdh_reply(struct ssh_transport *transport)
 {
 	int ret;
@@ -239,20 +252,24 @@ static int send_kex_ecdh_reply(struct ssh_transport *transport)
 		goto exit;
 	}
 
-	/* Ephemeral key */
-	pub_status = psa_export_public_key(
-		transport->ecdh_ephemeral_key,
-		pubkey_buff, sizeof(pubkey_buff), &pubkey_len);
-	if (pub_status != PSA_SUCCESS) {
-		NET_ERR("Failed to write pubkey: %d", pub_status);
-		ret = -EIO;
-		goto exit;
-	}
+	/* Ephemeral key, or S_REPLY of a hybrid key exchange */
+	if (transport->hybrid_reply != NULL) {
+		pubkey_str = *transport->hybrid_reply;
+	} else {
+		pub_status = psa_export_public_key(
+			transport->ecdh_ephemeral_key,
+			pubkey_buff, sizeof(pubkey_buff), &pubkey_len);
+		if (pub_status != PSA_SUCCESS) {
+			NET_ERR("Failed to write pubkey: %d", pub_status);
+			ret = -EIO;
+			goto exit;
+		}
 
-	pubkey_str = (struct ssh_string){
-		.len = pubkey_len,
-		.data = pubkey_buff
-	};
+		pubkey_str = (struct ssh_string){
+			.len = pubkey_len,
+			.data = pubkey_buff
+		};
+	}
 
 	if (!ssh_payload_write_string(&payload, &pubkey_str)) {
 		ret = -ENOBUFS;

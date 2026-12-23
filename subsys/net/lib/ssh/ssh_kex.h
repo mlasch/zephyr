@@ -27,4 +27,10 @@ int ssh_kex_ecdh_send_kex_ecdh_init(struct ssh_transport *transport);
 int ssh_kex_ecdh_process_msg(struct ssh_transport *transport, uint8_t msg_id,
 			     struct ssh_payload *rx_pkt);
 
+#ifdef CONFIG_SSH_KEX_MLKEM768X25519
+/* Sets transport->shared_secret and transport->hybrid_reply */
+int ssh_kex_mlkem_gen_shared_secret(struct ssh_transport *transport,
+				    const struct ssh_string *c_init);
+#endif
+
 #endif

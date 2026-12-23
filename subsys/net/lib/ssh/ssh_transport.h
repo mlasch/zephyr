@@ -130,6 +130,8 @@ struct ssh_transport {
 	struct ssh_string *exchange_hash;
 	struct ssh_string *session_id;
 	psa_key_id_t ecdh_ephemeral_key;
+	/* S_REPLY of a hybrid key exchange, sent instead of the ephemeral key */
+	struct ssh_string *hybrid_reply;
 
 	struct ssh_cipher_aes128_ctr {
 		psa_key_id_t key_id;
@@ -170,7 +172,7 @@ struct ssh_transport {
 	struct ssh_channel channels[CONFIG_SSH_MAX_CHANNELS];
 
 	uint8_t kex_heap_buf[4096];
-	uint8_t tx_buf[2048]; /* TODO: config */
+	uint8_t tx_buf[CONFIG_SSH_TX_BUF_SIZE];
 	uint8_t rx_buf[2048];
 };
 

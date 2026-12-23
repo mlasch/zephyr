@@ -118,6 +118,31 @@ config SSH_HOST_KEY_ALG_RSA_SHA2_512
 	bool "rsa-sha2-512 host key algorithm"
 	imply PSA_WANT_ALG_SHA_512
 
+config SSH_KEX_MLKEM768X25519
+	bool "mlkem768x25519-sha256 key exchange for the server [EXPERIMENTAL]"
+	depends on SSH_SERVER
+	depends on MLKEM_NATIVE_768
+	select EXPERIMENTAL
+	help
+	  Offer a key exchange that combines ML-KEM-768 with X25519, so that
+	  recorded connections cannot be decrypted later with a quantum computer.
+	  The client decides whether it is used. The SSH client of Zephyr does not
+	  support it.
+
+	  Needs the mlkem-native module with CONFIG_MLKEM_NATIVE enabled, which
+	  allocates 13 KB during the key exchange.
+
+config SSH_TX_BUF_SIZE
+	int "SSH transmit buffer size (per transport)"
+	default 2304 if SSH_KEX_MLKEM768X25519
+	default 2048
+	range 2048 35000
+	help
+	  Has to hold the largest packet that is sent. With
+	  mlkem768x25519-sha256 this is the reply of the server to the key
+	  exchange, for which 2048 is enough with a 2048 bit RSA host key, but not
+	  with a 4096 bit one.
+
 config SSH_IDENTITY_OVERRIDE_ENABLE
 	bool "Override the default SSH identity (useful for testing)"
 
