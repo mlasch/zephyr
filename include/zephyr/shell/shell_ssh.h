@@ -68,6 +68,10 @@ struct shell_ssh_context {
 	int ssh_instance;
 	/** Is this context in use (server-side pool tracking) */
 	bool in_use;
+	/** Handler that has taken over the channel, NULL for a shell */
+	ssh_channel_event_callback_t exec_callback;
+	/** User data for @p exec_callback */
+	void *exec_user_data;
 };
 
 /** @cond INTERNAL_HIDDEN */
@@ -107,6 +111,28 @@ struct shell_ssh {
 	/** Is this transport in use */
 	bool in_use;
 };
+
+#if defined(CONFIG_SSH_SERVER) || defined(__DOXYGEN__)
+/**
+ * @brief Set the handler for commands that clients run without a shell.
+ *
+ * This is what "ssh <host> <command>" does. Without a handler, the server
+ * refuses such requests.
+ *
+ * The handler is called with an @ref SSH_CHANNEL_EVENT_REQUEST event of type
+ * @ref SSH_CHANNEL_REQUEST_EXEC. If it returns 0, it takes over the channel: it
+ * gets all further events of this channel, up to and including
+ * @ref SSH_CHANNEL_EVENT_CLOSED, and has to close the channel when the command
+ * is done. With any other return value the request is refused. The handler must
+ * not call ssh_channel_request_result(), the server replies to the request.
+ *
+ * The handler runs in the thread of the SSH server and must not block.
+ *
+ * @param callback Handler, or NULL to refuse all commands.
+ * @param user_data User-provided context pointer passed to @p callback.
+ */
+void shell_sshd_set_exec_callback(ssh_channel_event_callback_t callback, void *user_data);
+#endif /* CONFIG_SSH_SERVER || __DOXYGEN__ */
 
 /** @cond INTERNAL_HIDDEN */
 

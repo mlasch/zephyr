@@ -38,6 +38,10 @@ static const struct shell *const ssh_shell_instances[] = {
 
 static struct shell_ssh_context ssh_server_contexts[CONFIG_SSH_SERVER_SHELL_COUNT];
 
+/* Handler for commands, protected by ssh_lock */
+static ssh_channel_event_callback_t ssh_exec_callback;
+static void *ssh_exec_user_data;
+
 static struct shell_ssh_context *ssh_server_context_alloc(void)
 {
 	k_mutex_lock(&ssh_lock, K_FOREVER);
@@ -228,6 +232,38 @@ int shell_sshd_transport_event_callback(struct ssh_transport *transport,
 	return 0;
 }
 
+void shell_sshd_set_exec_callback(ssh_channel_event_callback_t callback, void *user_data)
+{
+	k_mutex_lock(&ssh_lock, K_FOREVER);
+	ssh_exec_callback = callback;
+	ssh_exec_user_data = user_data;
+	k_mutex_unlock(&ssh_lock);
+}
+
+/* Offer the command to the application */
+static bool shell_ssh_exec(struct shell_ssh_context *ctx, struct ssh_channel *channel,
+			   const struct ssh_channel_event *event)
+{
+	ssh_channel_event_callback_t callback;
+	void *callback_user_data;
+
+	k_mutex_lock(&ssh_lock, K_FOREVER);
+	callback = ssh_exec_callback;
+	callback_user_data = ssh_exec_user_data;
+	k_mutex_unlock(&ssh_lock);
+
+	/* A channel runs either a shell or one command */
+	if (callback == NULL || ctx->sh != NULL ||
+	    callback(channel, event, callback_user_data) != 0) {
+		return false;
+	}
+
+	ctx->exec_callback = callback;
+	ctx->exec_user_data = callback_user_data;
+
+	return true;
+}
+
 static int shell_ssh_setup(struct shell_ssh_context *ctx, struct ssh_channel *channel)
 {
 	static const struct shell_backend_config_flags cfg_flags =
@@ -258,6 +294,16 @@ static int sshd_channel_event_callback(struct ssh_channel *channel,
 {
 	struct shell_ssh_context *ctx = user_data;
 
+	if (ctx->exec_callback != NULL && event->type != SSH_CHANNEL_EVENT_REQUEST) {
+		int ret = ctx->exec_callback(channel, event, ctx->exec_user_data);
+
+		if (event->type == SSH_CHANNEL_EVENT_CLOSED) {
+			ssh_server_context_free(ctx);
+		}
+
+		return ret;
+	}
+
 	switch (event->type) {
 	case SSH_CHANNEL_EVENT_REQUEST: {
 		bool success = false;
@@ -268,6 +314,10 @@ static int sshd_channel_event_callback(struct ssh_channel *channel,
 		case SSH_CHANNEL_REQUEST_SHELL: {
 			int ret;
 
+			if (ctx->exec_callback != NULL) {
+				break;
+			}
+
 			ret = shell_ssh_setup(ctx, channel);
 			if (ret != 0) {
 				LOG_ERR("shell_init error (%d)", ret);
@@ -277,6 +327,11 @@ static int sshd_channel_event_callback(struct ssh_channel *channel,
 
 			break;
 		}
+
+		case SSH_CHANNEL_REQUEST_EXEC:
+			success = ctx->exec_callback == NULL &&
+				  shell_ssh_exec(ctx, channel, event);
+			break;
 
 		case SSH_CHANNEL_REQUEST_PSEUDO_TERMINAL:
 			LOG_DBG("PTY request received, ignoring");
