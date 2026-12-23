@@ -35,6 +35,7 @@ struct ssh_transport_user_request {
 		SSH_TRANSPORT_USER_REQUEST_OPEN_CHANNEL_RESULT,		/* Server only */
 		SSH_TRANSPORT_USER_REQUEST_CHANNEL_REQUEST,
 		SSH_TRANSPORT_USER_REQUEST_CHANNEL_REQUEST_RESULT,
+		SSH_TRANSPORT_USER_REQUEST_CHANNEL_EXIT_STATUS,		/* Server only */
 		SSH_TRANSPORT_USER_REQUEST_CHANNEL_CLOSE,
 	} type;
 	union {
@@ -65,6 +66,10 @@ struct ssh_transport_user_request {
 			struct ssh_channel *channel;
 			bool success;
 		} channel_request_result;
+		struct ssh_transport_user_request_channel_exit_status {
+			struct ssh_channel *channel;
+			uint32_t exit_status;
+		} channel_exit_status;
 		struct ssh_transport_user_request_channel_close {
 			struct ssh_channel *channel;
 		} channel_close;

@@ -106,6 +106,10 @@ struct ssh_channel_event_channel_request {
 	const char *command;
 	/** Length of @p command in bytes. */
 	size_t command_len;
+	/** Exit status for @ref SSH_CHANNEL_REQUEST_EXIT_STATUS, 0 for all
+	 * other types.
+	 */
+	uint32_t exit_status;
 	/* TODO: Data of the other request types */
 };
 
@@ -274,6 +278,23 @@ int ssh_channel_open_result(struct ssh_channel *channel, bool success,
  */
 int ssh_channel_request_result(struct ssh_channel *channel, bool success);
 
+#if defined(CONFIG_SSH_SERVER) || defined(__DOXYGEN__)
+/**
+ * @brief Send the exit status of a command to the client.
+ *
+ * Call this before ssh_channel_close(). Without it, clients report that the
+ * command has failed.
+ *
+ * @param channel Pointer to the SSH channel.
+ * @param exit_status Exit status, 0 for success.
+ *
+ * @retval 0 The exit status is queued.
+ * @retval -EINVAL Invalid argument, or the channel cannot be used for this.
+ * @retval -ENOMSG Too many requests are waiting to be processed.
+ */
+int ssh_channel_exit_status(struct ssh_channel *channel, uint32_t exit_status);
+#endif /* CONFIG_SSH_SERVER || __DOXYGEN__ */
+
 #if defined(CONFIG_SSH_CLIENT) || defined(__DOXYGEN__)
 /**
  * @brief Request an interactive shell on a channel.
@@ -346,7 +367,8 @@ int ssh_channel_write_stderr(struct ssh_channel *channel, const void *data, uint
 /**
  * @brief Close an SSH channel.
  *
- * Send a channel close message to the peer and release the channel. On success,
+ * Send a channel close message to the peer and release the channel. Data that
+ * was written before is sent first, as far as the peer accepts it. On success,
  * the channel handle must no longer be used. The associated channel callback
  * (if any) receives a @ref SSH_CHANNEL_EVENT_CLOSED event.
  *
