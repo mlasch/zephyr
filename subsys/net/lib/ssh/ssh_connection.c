@@ -146,6 +146,31 @@ int ssh_channel_request_shell(struct ssh_channel *channel)
 	request.channel_request.channel = channel;
 	request.channel_request.type = SSH_CHANNEL_REQUEST_SHELL;
 	request.channel_request.want_reply = true;
+	request.channel_request.command = NULL;
+
+	return ssh_transport_queue_user_request(transport, &request);
+}
+
+int ssh_channel_request_exec(struct ssh_channel *channel, const char *command)
+{
+	struct ssh_transport_user_request request;
+	struct ssh_transport *transport;
+
+	if (channel == NULL || !channel->in_use || command == NULL) {
+		return -EINVAL;
+	}
+
+	transport = channel->transport;
+	if (transport == NULL || !transport->running ||
+	    !transport->authenticated || transport->server) {
+		return -EINVAL;
+	}
+
+	request.type = SSH_TRANSPORT_USER_REQUEST_CHANNEL_REQUEST;
+	request.channel_request.channel = channel;
+	request.channel_request.type = SSH_CHANNEL_REQUEST_EXEC;
+	request.channel_request.want_reply = true;
+	request.channel_request.command = command;
 
 	return ssh_transport_queue_user_request(transport, &request);
 }
@@ -431,6 +456,23 @@ int ssh_connection_process_msg(struct ssh_transport *transport, uint8_t msg_id,
 				term_height_pixels);
 			NET_HEXDUMP_DBG(term_encoded_modes.data, term_encoded_modes.len,
 					"PSEUDO_TERMINAL modes:");
+		}
+
+		event.channel_request.command = NULL;
+		event.channel_request.command_len = 0;
+
+		if (req_type == SSH_CHANNEL_REQUEST_EXEC ||
+		    req_type == SSH_CHANNEL_REQUEST_SUBSYSTEM) {
+			struct ssh_string command;
+
+			if (!ssh_payload_read_string(rx_pkt, &command) ||
+			    !ssh_payload_read_complete(rx_pkt)) {
+				NET_ERR("Length error");
+				return -1;
+			}
+
+			event.channel_request.command = (const char *)command.data;
+			event.channel_request.command_len = command.len;
 		}
 
 		event.type = SSH_CHANNEL_EVENT_REQUEST;
@@ -831,7 +873,7 @@ int ssh_connection_send_channel_request_pseudo_terminal(struct ssh_transport *tr
 int ssh_connection_send_channel_request(struct ssh_transport *transport,
 					uint32_t recipient_channel,
 					const struct ssh_string *channel_type,
-					bool want_reply)
+					bool want_reply, const char *command)
 {
 	int ret;
 
@@ -841,7 +883,8 @@ int ssh_connection_send_channel_request(struct ssh_transport *transport,
 	    !ssh_payload_write_byte(&payload, SSH_MSG_CHANNEL_REQUEST) ||
 	    !ssh_payload_write_u32(&payload, recipient_channel) ||
 	    !ssh_payload_write_string(&payload, channel_type) ||
-	    !ssh_payload_write_bool(&payload, want_reply)) {
+	    !ssh_payload_write_bool(&payload, want_reply) ||
+	    (command != NULL && !ssh_payload_write_cstring(&payload, command))) {
 		return -ENOBUFS;
 	}
 

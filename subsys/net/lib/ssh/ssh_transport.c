@@ -961,6 +961,8 @@ static int process_user_request(struct ssh_transport *transport,
 	case SSH_TRANSPORT_USER_REQUEST_CHANNEL_REQUEST: {
 		static const struct ssh_string channel_type_shell =
 			SSH_STRING_LITERAL("shell");
+		static const struct ssh_string channel_type_exec =
+			SSH_STRING_LITERAL("exec");
 		const struct ssh_string *channel_type;
 		struct ssh_channel *channel;
 		bool want_reply;
@@ -981,6 +983,10 @@ static int process_user_request(struct ssh_transport *transport,
 			break;
 		}
 
+		case SSH_CHANNEL_REQUEST_EXEC:
+			channel_type = &channel_type_exec;
+			break;
+
 		default:
 			return -1;
 		}
@@ -989,7 +995,7 @@ static int process_user_request(struct ssh_transport *transport,
 
 		return ssh_connection_send_channel_request(
 			transport, channel->remote_channel,
-			channel_type, want_reply);
+			channel_type, want_reply, request->channel_request.command);
 	}
 #endif
 	default:

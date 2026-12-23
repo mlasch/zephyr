@@ -24,7 +24,7 @@ int ssh_connection_send_channel_request_pseudo_terminal(struct ssh_transport *tr
 int ssh_connection_send_channel_request(struct ssh_transport *transport,
 					uint32_t recipient_channel,
 					const struct ssh_string *channel_type,
-					bool want_reply);
+					bool want_reply, const char *command);
 #endif
 
 #ifdef CONFIG_SSH_SERVER
