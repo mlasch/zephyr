@@ -557,6 +557,17 @@ int ssh_transport_send_packet(struct ssh_transport *transport, struct ssh_payloa
 		}
 
 		NET_HEXDUMP_DBG(encrypt_buf, encrypt_len, "TX encrypt:");
+		NET_HEXDUMP_DBG(mac_tag, mac_tag_len, "TX digest:");
+
+		/* Send the MAC together with the packet. On its own, Nagle's
+		 * algorithm would hold it back until the peer has acknowledged
+		 * the packet, which peers delay as well.
+		 */
+		if (payload->size < total_len + mac_tag_len) {
+			return -ENOBUFS;
+		}
+		memcpy(&payload->data[total_len], mac_tag, mac_tag_len);
+		total_len += mac_tag_len;
 	}
 
 	send_ret = sendall(transport->sock, payload->data, total_len);
@@ -566,18 +577,6 @@ int ssh_transport_send_packet(struct ssh_transport *transport, struct ssh_payloa
 	}
 
 	transport->tx_bytes_since_kex += total_len;
-	if (transport->encrypted) {
-		NET_HEXDUMP_DBG(mac_tag, mac_tag_len, "TX digest:");
-
-		send_ret = sendall(transport->sock, mac_tag, mac_tag_len);
-		if (send_ret < 0) {
-			NET_DBG("Failed to send %s (%d)", "mac_tag", -errno);
-			return -errno;
-		}
-
-		transport->tx_bytes_since_kex += mac_tag_len;
-	}
-
 	transport->tx_seq_num++;
 
 	return 0;
