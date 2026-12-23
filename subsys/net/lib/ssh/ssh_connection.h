@@ -33,6 +33,8 @@ int ssh_connection_send_channel_open_confirmation(struct ssh_transport *transpor
 						  uint32_t sender_channel,
 						  uint32_t initial_window_size,
 						  uint32_t maximum_packet_size);
+int ssh_connection_send_channel_exit_status(struct ssh_transport *transport,
+					    uint32_t recipient_channel, uint32_t exit_status);
 #endif
 
 int ssh_connection_send_channel_result(struct ssh_transport *transport, bool success,

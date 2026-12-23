@@ -29,6 +29,7 @@ LOG_MODULE_REGISTER(ssh, CONFIG_SSH_LOG_LEVEL);
 #define ZEPHYR_SSH_IDENTITY "SSH-2.0-zephyr " ZEPHYR_SSH_VERSION
 #endif
 
+static int send_pending_data(struct ssh_transport *transport, struct ssh_channel *channel);
 static int update_channels(struct ssh_transport *transport);
 static int check_kex_expiry(struct ssh_transport *transport);
 static int process_user_requests(struct ssh_transport *transport);
@@ -647,6 +648,66 @@ int ssh_transport_update(struct ssh_transport *transport)
 	return 0;
 }
 
+/* Send the data waiting in the TX buffers, as far as the peer accepts it */
+static int send_pending_data(struct ssh_transport *transport, struct ssh_channel *channel)
+{
+	int ret;
+
+	while (channel->tx_window_rem > 0 && !ring_buf_is_empty(&channel->tx_ring_buf)) {
+		uint8_t *data;
+		uint32_t len = min(channel->tx_mtu, channel->tx_window_rem);
+		struct ssh_channel_event event;
+
+		/* Assuming up to 256 bytes overhead for headers and random padding */
+		BUILD_ASSERT(sizeof(transport->tx_buf) > 256);
+
+		len = min(len, sizeof(transport->tx_buf) - 256);
+		len = min(ring_buf_get_ptr(&channel->tx_ring_buf, &data, 0), len);
+		channel->tx_window_rem -= len;
+
+		ret = ssh_connection_send_channel_data(
+			transport, channel->remote_channel, data, len);
+		ring_buf_consume(&channel->tx_ring_buf, len);
+		if (ret != 0) {
+			return ret;
+		}
+
+		event.type = SSH_CHANNEL_EVENT_TX_DATA_READY;
+		if (channel->callback != NULL) {
+			channel->callback(channel, &event, channel->user_data);
+		}
+	}
+
+	while (channel->tx_window_rem > 0 &&
+	       !ring_buf_is_empty(&channel->tx_stderr_ring_buf)) {
+		uint8_t *data;
+		uint32_t len = min(channel->tx_mtu, channel->tx_window_rem);
+		struct ssh_channel_event event;
+
+		/* Assuming up to 256 bytes overhead for headers and random padding */
+		BUILD_ASSERT(sizeof(transport->tx_buf) > 256);
+
+		len = min(len, sizeof(transport->tx_buf) - 256);
+		len = min(ring_buf_get_ptr(&channel->tx_stderr_ring_buf, &data, 0), len);
+		channel->tx_window_rem -= len;
+
+		ret = ssh_connection_send_channel_extended_data(
+			transport, channel->remote_channel,
+			SSH_EXTENDED_DATA_STDERR, data, len);
+		ring_buf_consume(&channel->tx_stderr_ring_buf, len);
+		if (ret != 0) {
+			return ret;
+		}
+
+		event.type = SSH_CHANNEL_EVENT_TX_DATA_READY;
+		if (channel->callback != NULL) {
+			channel->callback(channel, &event, channel->user_data);
+		}
+	}
+
+	return 0;
+}
+
 int update_channels(struct ssh_transport *transport)
 {
 	int ret = 0;
@@ -664,59 +725,10 @@ int update_channels(struct ssh_transport *transport)
 			continue;
 		}
 
-		/* Send any pending data */
-		while (channel->tx_window_rem > 0 && !ring_buf_is_empty(&channel->tx_ring_buf)) {
-			uint8_t *data;
-			uint32_t len = min(channel->tx_mtu, channel->tx_window_rem);
-			struct ssh_channel_event event;
-
-			/* Assuming up to 256 bytes overhead for headers and random padding */
-			BUILD_ASSERT(sizeof(transport->tx_buf) > 256);
-
-			len = min(len, sizeof(transport->tx_buf) - 256);
-			len = min(ring_buf_get_ptr(&channel->tx_ring_buf, &data, 0), len);
-			channel->tx_window_rem -= len;
-
-			ret = ssh_connection_send_channel_data(
-				transport, channel->remote_channel, data, len);
-			ring_buf_consume(&channel->tx_ring_buf, len);
-			if (ret != 0) {
-				/* Close channel? */
-				break;
-			}
-
-			event.type = SSH_CHANNEL_EVENT_TX_DATA_READY;
-			if (channel->callback != NULL) {
-				channel->callback(channel, &event, channel->user_data);
-			}
-		}
-
-		while (channel->tx_window_rem > 0 &&
-		       !ring_buf_is_empty(&channel->tx_stderr_ring_buf)) {
-			uint8_t *data;
-			uint32_t len = min(channel->tx_mtu, channel->tx_window_rem);
-			struct ssh_channel_event event;
-
-			/* Assuming up to 256 bytes overhead for headers and random padding */
-			BUILD_ASSERT(sizeof(transport->tx_buf) > 256);
-
-			len = min(len, sizeof(transport->tx_buf) - 256);
-			len = min(ring_buf_get_ptr(&channel->tx_stderr_ring_buf, &data, 0), len);
-			channel->tx_window_rem -= len;
-
-			ret = ssh_connection_send_channel_extended_data(
-				transport, channel->remote_channel,
-				SSH_EXTENDED_DATA_STDERR, data, len);
-			ring_buf_consume(&channel->tx_stderr_ring_buf, len);
-			if (ret != 0) {
-				/* Close channel? */
-				break;
-			}
-
-			event.type = SSH_CHANNEL_EVENT_TX_DATA_READY;
-			if (channel->callback != NULL) {
-				channel->callback(channel, &event, channel->user_data);
-			}
+		ret = send_pending_data(transport, channel);
+		if (ret != 0) {
+			/* Close channel? */
+			break;
 		}
 
 		/* Adjust RX window */
@@ -885,13 +897,31 @@ static int process_user_request(struct ssh_transport *transport,
 
 		return ret;
 	}
+#ifdef CONFIG_SSH_SERVER
+	case SSH_TRANSPORT_USER_REQUEST_CHANNEL_EXIT_STATUS: {
+		struct ssh_channel *channel = request->channel_exit_status.channel;
+
+		if (!channel->open) {
+			/* The client has closed the channel in the meantime */
+			return 0;
+		}
+
+		return ssh_connection_send_channel_exit_status(
+			transport, channel->remote_channel,
+			request->channel_exit_status.exit_status);
+	}
+#endif
 	case SSH_TRANSPORT_USER_REQUEST_CHANNEL_CLOSE: {
 		struct ssh_channel *channel = request->channel_close.channel;
 		int ret = 0;
 
 		if (channel->open && channel->remote_channel != UINT32_MAX) {
-			ret = ssh_connection_send_channel_close(transport,
-								channel->remote_channel);
+			/* The TX buffers are gone after this */
+			ret = send_pending_data(transport, channel);
+			if (ret == 0) {
+				ret = ssh_connection_send_channel_close(
+					transport, channel->remote_channel);
+			}
 		}
 
 		ssh_connection_free_channel(channel);
