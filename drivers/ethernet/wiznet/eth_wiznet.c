@@ -134,7 +134,8 @@ int wiznet_tx(const struct device *dev, struct net_pkt *pkt)
 	return 0;
 }
 
-void wiznet_rx(const struct device *dev)
+/* Reads one frame. Returns false if there was none or it could not be read. */
+bool wiznet_rx(const struct device *dev)
 {
 	const struct wiznet_config *cfg = dev->config;
 	struct wiznet_runtime *ctx = dev->data;
@@ -149,33 +150,36 @@ void wiznet_rx(const struct device *dev)
 	uint16_t reader;
 
 	if (wiznet_read(dev, cfg->regs->s0_rx_rsr, tmp, 2) < 0) {
-		return;
+		return false;
 	}
 	rx_buf_len = sys_get_be16(tmp);
 
 	if (rx_buf_len == 0) {
-		return;
+		return false;
 	}
 
 	if (wiznet_read(dev, cfg->regs->s0_rx_rd, tmp, 2) < 0) {
-		return;
+		return false;
 	}
 	off = sys_get_be16(tmp);
 
 	if (wiznet_readbuf(dev, off, header, 2) < 0) {
-		return;
+		return false;
 	}
 	if (sys_get_be16(header) <= 2U) {
 		LOG_ERR("%s: invalid header size %u", dev->name, sys_get_be16(header));
-		return;
+		return false;
 	}
 	rx_len = sys_get_be16(header) - 2;
 
 	pkt = net_pkt_rx_alloc_with_buffer(ctx->iface, rx_len, NET_AF_UNSPEC, 0,
 					   K_MSEC(CONFIG_ETH_WIZNET_TIMEOUT));
 	if (!pkt) {
+		/* Drop the frame. If it stayed in the chip, its buffer could fill up,
+		 * and then there are no more interrupts.
+		 */
 		eth_stats_update_errors_rx(ctx->iface);
-		return;
+		goto done;
 	}
 
 	pkt_buf = pkt->buffer;
@@ -201,7 +205,7 @@ void wiznet_rx(const struct device *dev)
 		if (wiznet_readbuf(dev, reader, data_ptr, frame_len) < 0) {
 			eth_stats_update_errors_rx(ctx->iface);
 			net_pkt_unref(pkt);
-			return;
+			return false;
 		}
 		net_buf_add(pkt_buf, frame_len);
 		reader += (uint16_t)frame_len;
@@ -214,41 +218,46 @@ void wiznet_rx(const struct device *dev)
 		net_pkt_unref(pkt);
 	}
 
+done:
 	sys_put_be16(off + 2 + rx_len, tmp);
 	wiznet_write(dev, cfg->regs->s0_rx_rd, tmp, 2);
 	wiznet_command(dev, WIZNET_S0_CR_RECV);
+
+	return true;
 }
 
 static uint8_t wiznet_check_for_ir(const struct device *dev)
 {
 	const struct wiznet_config *cfg = dev->config;
 	struct wiznet_runtime *ctx = dev->data;
+	uint8_t handled = 0U;
 	uint8_t ir;
 
-	if (cfg->ops->clear_pending != NULL) {
-		cfg->ops->clear_pending(dev);
-	}
+	/* The chip signals each received frame once, and not again for those that
+	 * are still in its buffer. So always read until it is empty.
+	 */
+	do {
+		if (cfg->ops->clear_pending != NULL) {
+			cfg->ops->clear_pending(dev);
+		}
 
-	if (wiznet_read(dev, cfg->regs->s0_ir, &ir, 1) < 0) {
-		return 0U;
-	}
+		if (wiznet_read(dev, cfg->regs->s0_ir, &ir, 1) < 0) {
+			break;
+		}
 
-	if (ir != 0U) {
-		wiznet_write(dev, cfg->regs->s0_irclr, &ir, 1);
-		LOG_DBG("IR received");
+		if (ir != 0U) {
+			wiznet_write(dev, cfg->regs->s0_irclr, &ir, 1);
+			LOG_DBG("IR received");
+			handled |= ir;
+		}
 
 		if ((ir & WIZNET_S0_IR_SENDOK) != 0U) {
 			k_sem_give(&ctx->tx_sem);
 			LOG_DBG("TX Done");
 		}
+	} while (wiznet_rx(dev));
 
-		if ((ir & WIZNET_S0_IR_RECV) != 0U) {
-			wiznet_rx(dev);
-			LOG_DBG("RX Done");
-		}
-	}
-
-	return ir;
+	return handled;
 }
 
 static void wiznet_thread_poll(const struct device *dev)
@@ -287,6 +296,7 @@ static void wiznet_thread_interrupt(const struct device *dev)
 		}
 	} else if (res == -EAGAIN) {
 		cfg->ops->update_link_status(dev);
+		wiznet_check_for_ir(dev);
 	}
 }
 
